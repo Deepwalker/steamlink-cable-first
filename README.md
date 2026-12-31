@@ -2,7 +2,7 @@
 
 A small patch for SteamVR on Linux. When a Meta Quest is connected with a USB cable, Steam Link stops sending a second copy of the video over Wi-Fi.
 
-**Status:** tested on Valve's own sending code with stand-in links (`test/run.sh`). Not yet confirmed with a real headset. Works with SteamVR 2.19.7 only.
+**Status:** works with a Quest 3 and SteamVR 2.19.7 (first live run: 319 Mbit/s over the cable, 1 Mbit/s over Wi-Fi). Other SteamVR versions are left untouched.
 
 ## Why
 
@@ -18,15 +18,16 @@ The headset still needs Wi-Fi to find the PC and connect.
 
 ## Before you install
 
-1. Give the PC's end of the cable the address [Valve asks for on Linux](https://help.steampowered.com/en/faqs/view/0E2C-406B-9135-38A4). With NetworkManager:
+1. Stop NetworkManager from dropping the cable connection while it waits for an address the headset never gives:
 
    ```sh
    nmcli connection add type ethernet con-name "Quest USB" ifname "*" match.driver cdc_ncm \
-     ipv4.method manual ipv4.addresses 10.86.13.38/29 ipv4.never-default yes \
-     ipv6.method link-local ipv6.never-default yes
+     ipv4.method auto ipv4.dhcp-timeout infinity ipv6.method link-local
    ```
 
    This profile applies to every `cdc_ncm` network device, not only to a Quest.
+
+   Valve's guide suggests [giving the cable the address 10.86.13.38](https://help.steampowered.com/en/faqs/view/0E2C-406B-9135-38A4). On our Quest 3 that made things worse: the headset stopped finding the PC until the address was removed.
 
 2. Close SteamVR and check `steamvr.vrsettings` (in Steam's `config` folder). In `driver_vrlink`, `allowMultipleLinks` must be `true` or absent. With `false`, Steam Link keeps only the first connection, which is usually Wi-Fi.
 
