@@ -1,12 +1,13 @@
-// Steam Link (SteamVR driver "vrlink") over a USB cable. Two changes:
+// Steam Link (SteamVR driver "vrlink") over a USB cable. Three changes:
 //  1. Video leaves for the cable at an even pace. Valve's driver hands a whole frame to the
 //     network in about 0.1 ms, and a Quest 3 loses part of such a burst on its USB side.
 //  2. While the headset confirms that it gets the stream over the cable, no second copy is
 //     sent over Wi-Fi. Valve's driver sends every packet over every link it has.
+//  3. Video frames come out in an even size, full ones too (encoder.c).
 //
 // This file is loaded in place of Valve's driver, loads the original (driver_vrlink_valve.so,
-// next to it), and replaces two pointers in memory: "queue a packet on this link" and
-// sendto(). Valve's file is not changed. A version it does not know is left as it is.
+// next to it), and replaces three pointers in memory: "queue a packet on this link",
+// sendto() and dlsym(). Valve's file is not changed. A version it does not know is left as it is.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -23,12 +24,13 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "encoder.h"
 
 typedef void *(*factory_t)(const char *, int *);
 typedef int (*send_t)(void *link, const void *data, int len, uint64_t when);
 typedef ssize_t (*sendto_t)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
 
-enum { VTABLE = 0x2b0dd0, SLOT = 5, SEND = 0xbfd50, SENDTO = 0x2be450 };   // SteamVR 2.19.7
+enum { VTABLE = 0x2b0dd0, SLOT = 5, SEND = 0xbfd50, SENDTO = 0x2be450, DLSYM = 0x2be410 };   // SteamVR 2.19.7
 enum { QUIET_MS = 500, KEEP_ONE_IN = 256 };
 // At most FULL bytes (10 ms) wait here. The rest stays in the driver's own queue, which
 // throws old packets away when the stream restarts.
@@ -192,6 +194,8 @@ static int send_hook(void *link, const void *data, int len, uint64_t when) {
     return send_original(link, data, len, when);
 }
 
+static void *dlsym_hook(void *from, const char *name) { return encoder_function(name, dlsym(from, name), say); }
+
 static void patch(void) {
     Dl_info i;
     if (!dladdr((void *)factory, &i)) return;
@@ -203,6 +207,8 @@ static void patch(void) {
     if (*slot != base + SEND) { say("unknown SteamVR version (table), nothing changed"); return; }
     void **out = (void **)(base + SENDTO);
     if (*out != dlsym(RTLD_DEFAULT, "sendto")) { say("unknown SteamVR version (sendto), nothing changed"); return; }
+    void **find = (void **)(base + DLSYM);
+    if (*find != dlsym(RTLD_DEFAULT, "dlsym")) { say("unknown SteamVR version (dlsym), nothing changed"); return; }
     long page = sysconf(_SC_PAGESIZE);
     void *p = (void *)((uintptr_t)slot & -page);
     if (mprotect(p, page, PROT_READ | PROT_WRITE)) { say("could not change the table"); return; }
@@ -211,7 +217,8 @@ static void patch(void) {
     mprotect(p, page, PROT_READ);
     sendto_original = (sendto_t)*out;
     *out = (void *)sendto_hook;                                     // this table stays writable
-    say("ready: cable first, %d Mbit/s pace", PACE_MBIT);
+    *find = (void *)dlsym_hook;
+    say("ready: cable first, %d Mbit/s pace, even frames", PACE_MBIT);
 }
 
 __attribute__((constructor)) static void load(void) {
