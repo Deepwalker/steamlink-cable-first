@@ -2,7 +2,7 @@
 
 A small patch for SteamVR on Linux that makes Steam Link usable over a USB cable with a Meta Quest.
 
-**Status:** for SteamVR 2.19.7 only. Packet loss was measured on a real Quest 3 (below). A long game session is still to be confirmed.
+**Status:** experimental, for SteamVR 2.19.7 only. Even pacing removes the packet loss measured on a real Quest 3 (below), but the first game session at a 350 Mbit/s bitrate still kept breaking up: once one frame was late, the full frames sent to recover (about 2.2 MB each) did not fit through the cable in time. Lower bitrates are not tested yet.
 
 ## Why
 
@@ -12,6 +12,7 @@ A small patch for SteamVR on Linux that makes Steam Link usable over a USB cable
 ## What it does
 
 - Sends packets to the cable at an even pace of 600 Mbit/s instead of all at once.
+- Keeps at most 10 ms of packets waiting. The rest stays in Steam Link's own queue, which drops old packets when the stream restarts.
 - While the headset confirms that packets arrive over the cable, video goes over the cable only. One packet in 256 still goes over Wi-Fi, so that connection stays alive.
 - If the cable goes quiet for half a second, everything is sent over all connections again.
 - Without a cable, nothing changes.

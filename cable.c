@@ -30,7 +30,9 @@ typedef ssize_t (*sendto_t)(int, const void *, size_t, int, const struct sockadd
 
 enum { VTABLE = 0x2b0dd0, SLOT = 5, SEND = 0xbfd50, SENDTO = 0x2be450 };   // SteamVR 2.19.7
 enum { QUIET_MS = 500, KEEP_ONE_IN = 256 };
-enum { PACE_MBIT = 600, HURRY_MBIT = 800, HURRY_BYTES = 1000000, CHUNK = 16, SLOTS = 4096, ROOM = 3900 };
+// At most FULL bytes (10 ms) wait here. The rest stays in the driver's own queue, which
+// throws old packets away when the stream restarts.
+enum { PACE_MBIT = 600, FULL = 750000, CHUNK = 16, SLOTS = 4096, ROOM = 3900 };
 
 // The code whose data layout is relied on. Any difference: another version, hands off.
 static const struct { uint32_t at; uint8_t n; const char *is; } known[] = {
@@ -101,7 +103,7 @@ static void *pace(void *unused) {
     while (!stop) {
         if (head == tail) { pthread_cond_wait(&more, &lock); continue; }
         uint32_t n = head - tail, at = tail;
-        size_t left = waiting, bytes = 0;
+        size_t bytes = 0;
         if (n > CHUNK) n = CHUNK;
         pthread_mutex_unlock(&lock);
         int64_t t = now_ns();
@@ -115,7 +117,7 @@ static void *pace(void *unused) {
             if (sendto_original(p->fd, p->data, p->len, p->flags, (struct sockaddr *)&p->to, p->alen) < 0 && errno != EAGAIN) bad = errno;
             bytes += p->len;
         }
-        free_at += (int64_t)bytes * 8000 / (left > HURRY_BYTES ? HURRY_MBIT : PACE_MBIT);
+        free_at += (int64_t)bytes * 8000 / PACE_MBIT;
         pthread_mutex_lock(&lock);
         tail += n;
         waiting -= bytes;
@@ -142,7 +144,7 @@ static ssize_t sendto_hook(int fd, const void *data, size_t len, int flags, cons
     if (running < 0 || stop) { pthread_mutex_unlock(&lock); return sendto_original(fd, data, len, flags, to, alen); }
     ssize_t r = len;
     if (failed) { errno = failed; failed = 0; r = -1; }             // as if this send had failed
-    else if (head - tail == SLOTS) { errno = EAGAIN; r = -1; }
+    else if (head - tail == SLOTS || waiting >= FULL) { errno = EAGAIN; r = -1; }   // the driver tries again
     else {
         packet *p = &ring[head % SLOTS];
         p->fd = fd; p->flags = flags; p->len = len; p->alen = alen;
@@ -154,6 +156,10 @@ static ssize_t sendto_hook(int fd, const void *data, size_t len, int flags, cons
     }
     int e = errno;
     pthread_mutex_unlock(&lock);
+    if (r < 0 && e == EAGAIN) {                                     // it asks again at once: slow it down
+        struct timespec d = {0, 200000};
+        nanosleep(&d, 0);
+    }
     errno = e;
     return r;
 }
