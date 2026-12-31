@@ -19,6 +19,6 @@ echo "== with the patch"; cat "$T/patched"
 echo "== log of the patch"; cat "$T/log.txt"
 echo "== Valve's driver alone"; cat "$T/valve"
 echo "== a stream of 350 Mbit/s with the patch"
-for t in "0 0:nothing is lost" "20 0:16 packets in a row lost, about once in 1000" "0 90:a second of frames of 750 KB"; do
+for t in "0 0:nothing is lost" "20 0:16 packets in a row lost, about once in 1000" "0 90:a second of frames of 750 KB" "0 0 200:the cable stands still for 200 ms"; do
     echo "-- ${t#*:}"; VRLINK_CABLE_LOG=/dev/null "$T/stream" "$O/driver_vrlink.so" "$O/driver_vrlink_valve.so" 5 ${t%%:*}
 done

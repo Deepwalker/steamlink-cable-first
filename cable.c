@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -26,7 +27,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "encoder.h"
@@ -47,6 +51,8 @@ enum { AHEAD = 1000 };
 // waited for OLD_US is of no use: then all but the last FRESH_US of it is dropped, so that a
 // new full frame gets through.
 enum { PACE_MBIT = 600, FULL = 750000, CHUNK = 16, SLOTS = 1024, ROOM = 3900, OLD_US = 35000, FRESH_US = 11000, AGAIN_US = 3000 };
+// A frame that began this long ago is not worth repeating: the pieces would hold up new ones.
+enum { TOO_LATE_US = 50000, STALL_MS = 60, SILENT_MS = 150 };
 enum { VIDEO = 5 };                     // the first byte of a message says what it is
 
 // The code whose data layout is relied on. Any difference: another version, hands off.
@@ -57,6 +63,10 @@ static const struct { uint32_t at; uint8_t n; const char *is; } known[] = {
     {0xbfc40, 8, "\x66\x83\xbf\xc0\x00\x00\x00\x00"},
     // the headset's report: bit set for the link that delivered -> [link+0x10] += 1
     {0xc2148, 9, "\x0f\xa3\xc1\x73\xd3\x83\x42\x10\x01"},
+    // not delivered by this link: [link+0x18] += 1; delivered by it first: [link+0x14] += 1
+    {0xc2120, 4, "\x83\x42\x18\x01"}, {0xc2129, 4, "\x83\x42\x14\x01"},
+    // when a frame began: [frame+0x10]
+    {0xd86fc, 4, "\x49\x89\x45\x10"},
     // when a piece was last sent: [frame+0x438+4*piece], the head of the frame [frame+0x4438]
     {0xd9c47, 8, "\x49\x8d\x84\x94\x38\x04\x00\x00"}, {0xd9e53, 8, "\x41\x8b\x84\x24\x38\x44\x00\x00"},
     // not again within 3000 us
@@ -90,6 +100,9 @@ static struct { uint64_t when, at; uint8_t urgent; } about[65536];     // the dr
 static _Atomic uint16_t newest, left;   // last one for the cable; last one that left in turn
 
 // For the log, once a minute.
+static _Atomic uint32_t too_late, slow_wake, slow_send, silence, wifi_first;    // the slow ones in us, silence in ms
+static _Atomic uint32_t cable_got, cable_lost;
+static _Atomic int64_t clock_shift;     // our clock minus the driver's, us
 static _Atomic uint32_t asked, early, wifi_bytes, urgent_n, old_n, forgets, most_behind;
 
 static int64_t now_ms(void) {
@@ -136,6 +149,29 @@ static int64_t now_ns(void) {
     return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
+static void longest(_Atomic uint32_t *most, int64_t v) { if (v > (int64_t)atomic_load(most)) atomic_store(most, (uint32_t)v); }
+
+// SteamVR asks the system service rtkit to put its network threads ahead of others. Do the same
+// for the pacer, or it would wait behind the game while they wait for it.
+static void *go_ahead(void *thread) {
+    extern char **environ;
+    char pid[40], tid[40];
+    snprintf(pid, sizeof pid, "uint64:%d", (int)getpid());
+    snprintf(tid, sizeof tid, "uint64:%ld", (long)thread);
+    char *a[] = {"dbus-send", "--system", "--print-reply", "--reply-timeout=3000", "--dest=org.freedesktop.RealtimeKit1", "/org/freedesktop/RealtimeKit1", "org.freedesktop.RealtimeKit1.MakeThreadHighPriorityWithPID", pid, tid, "int32:-11", 0};
+    posix_spawn_file_actions_t f;
+    posix_spawn_file_actions_init(&f);
+    posix_spawn_file_actions_addopen(&f, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&f, 2, "/dev/null", O_WRONLY, 0);
+    pid_t child;
+    int status = -1;
+    if (!posix_spawnp(&child, a[0], &f, 0, a, environ)) while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    posix_spawn_file_actions_destroy(&f);
+    int nice = getpriority(PRIO_PROCESS, (id_t)(long)thread);
+    say(nice < 0 ? "the pacer runs at high priority (%d)" : "the pacer runs at normal priority (%d), the service rtkit is not there or said no", nice);
+    return 0;
+}
+
 static int useless(const packet *p) {
     return p->known && (p->when < forget_when || p->at < drop_at);
 }
@@ -161,6 +197,8 @@ static void *pace(void *unused) {
     prctl(PR_SET_TIMERSLACK, 1000);
     pthread_setname_np(pthread_self(), "cable pacer");
     int64_t free_at = 0;
+    pthread_t t1;
+    int helper = !pthread_create(&t1, 0, go_ahead, (void *)syscall(SYS_gettid));
     pthread_mutex_lock(&lock);
     while (!stop) {
         if (urgent.head == urgent.tail && video.head == video.tail) { pthread_cond_wait(&more, &lock); continue; }
@@ -169,6 +207,9 @@ static void *pace(void *unused) {
             pthread_mutex_unlock(&lock);
             struct timespec d = {free_at / 1000000000, free_at % 1000000000};
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &d, 0);
+            int64_t late = now_ns() - free_at;
+            longest(&slow_wake, late / 1000);
+            if (late > STALL_MS * 1000000LL) say("the pacer was not given the processor for %d ms", (int)(late / 1000000));
             pthread_mutex_lock(&lock);
         } else free_at = t;
         uint32_t u = urgent.tail, v = video.tail;
@@ -177,11 +218,15 @@ static void *pace(void *unused) {
         while (n < CHUNK && (now[n] = next(&u, &v))) n++;
         pthread_mutex_unlock(&lock);
         size_t bytes = 0;
+        t = now_ns();
         for (int i = 0; i < n; i++) {
             packet *p = now[i];
             if (sendto_original(p->fd, p->data, p->len, p->flags, (struct sockaddr *)&p->to, p->alen) < 0 && errno != EAGAIN) bad = errno;
             bytes += p->len;
         }
+        t = now_ns() - t;
+        longest(&slow_send, t / 1000);
+        if (t > STALL_MS * 1000000LL) say("the system took %d ms to accept %d packets for the cable", (int)(t / 1000000), n);
         free_at += (int64_t)bytes * 8000 / PACE_MBIT;
         pthread_mutex_lock(&lock);
         for (; video.tail != v; video.tail++) {
@@ -201,6 +246,7 @@ static void *pace(void *unused) {
         if (bad) failed = bad;
     }
     pthread_mutex_unlock(&lock);
+    if (helper) pthread_join(t1, 0);
     return 0;
 }
 
@@ -287,8 +333,33 @@ static void report(int64_t now) {
     if (now - last < 60000) return;
     int first = !last;
     last = now;
+    uint32_t got = atomic_exchange(&cable_got, 0), lost = atomic_exchange(&cable_lost, 0), wf = atomic_exchange(&wifi_first, 0), wake = atomic_exchange(&slow_wake, 0), snd = atomic_exchange(&slow_send, 0), quiet = atomic_exchange(&silence, 0), tl = atomic_exchange(&too_late, 0);
     uint32_t a = atomic_exchange(&asked, 0), e = atomic_exchange(&early, 0), w = atomic_exchange(&wifi_bytes, 0), u = atomic_exchange(&urgent_n, 0), o = atomic_exchange(&old_n, 0), f = atomic_exchange(&forgets, 0), b = atomic_exchange(&most_behind, 0);
-    if (!first) say("minute: %u pieces asked for again, %u of them had not left yet; %u urgent packets, %.2f Mbit/s of copies over Wi-Fi; %u old packets dropped, %u restarts, at most %u packets behind", a, e, u, w * 8.0 / 60e6, o, f, b);
+    if (first) return;
+    say("minute: the cable lost %.2f%% of %u packets, Wi-Fi was first with %u; the pacer woke up to %.1f ms late, sending took up to %.1f ms, the headset was silent for up to %u ms", got + lost ? 100. * lost / (got + lost) : 0., got + lost, wf, wake / 1e3, snd / 1e3, quiet);
+    say("minute: %u pieces asked for again, %u of them had not left yet, %u were too late; %u urgent packets, %.2f Mbit/s of copies over Wi-Fi; %u old packets dropped, %u restarts, at most %u packets behind", a, e, tl, u, w * 8.0 / 60e6, o, f, b);
+}
+
+// The driver counts what the headset reports for each link, and starts from zero now and then.
+static uint32_t grown(const void *link, int at, uint32_t *last) {
+    uint32_t v = __atomic_load_n((const uint32_t *)((const uint8_t *)link + at), __ATOMIC_RELAXED), d = v >= *last ? v - *last : v;
+    *last = v;
+    return d;
+}
+
+static void count(const void *link, int64_t now) {
+    static uint32_t a, b;
+    static int64_t heard;
+    uint32_t got = grown(link, 0x10, &a), lost = grown(link, 0x18, &b);
+    atomic_fetch_add(&cable_got, got);
+    atomic_fetch_add(&cable_lost, lost);
+    if (!got && !lost) return;
+    if (heard && now - heard < 10000) {
+        longest(&silence, now - heard);
+        static int times;
+        if (now - heard > SILENT_MS && times++ < 200) say("nothing came from the headset for %d ms", (int)(now - heard));
+    }
+    heard = now;
 }
 
 // The driver calls this for each link in turn, one packet at a time.
@@ -301,16 +372,20 @@ static int send_hook(void *link, const void *data, int len, uint64_t when) {
             uint16_t n = u16(data);
             about[n].when = when;
             about[n].at = now_ns() / 1000;
+            atomic_store(&clock_shift, (int64_t)(about[n].at - when));
             about[n].urgent = repeating || not_video(data, len);
             atomic_store(&newest, n);
             uint16_t behind = n - atomic_load(&left);
             if (behind > atomic_load(&most_behind) && behind < 0x8000) atomic_store(&most_behind, behind);
         }
+        count(link, now);
         report(now);
         uint32_t c = __atomic_load_n((uint32_t *)((uint8_t *)link + 0x10), __ATOMIC_RELAXED);
         if (c != atomic_exchange(&confirmed, c) && c) atomic_store(&confirmed_at, now);
         return send_original(link, data, len, when);
     }
+    static uint32_t first;
+    atomic_fetch_add(&wifi_first, grown(link, 0x14, &first));
     int64_t at = atomic_load(&confirmed_at);
     int alive = at && now - at < QUIET_MS && atomic_fetch_add(&without, 1) < 32;   // 32 in a row: the cable is not in the list
     if (alive != atomic_exchange(&only_cable, alive)) {
@@ -346,6 +421,13 @@ static void forget_hook(void *link, uint64_t when, int wake) {
 static long again_hook(void *frame, const uint8_t *request) {
     uint8_t m[8 + 1024];
     int n = u16(request + 4) / 2, kept = 0;
+    uint64_t began;
+    memcpy(&began, (uint8_t *)frame + 0x10, 8);
+    if (atomic_load(&only_cable) && now_ns() / 1000 - atomic_load(&clock_shift) - (int64_t)began > TOO_LATE_US) {
+        atomic_fetch_add(&asked, n);
+        atomic_fetch_add(&too_late, n);
+        return 0;
+    }
     if (atomic_load(&only_cable) && n && n <= 512) {
         pthread_mutex_lock(&lock);
         int64_t before = now_ns() - AGAIN_US * 1000LL;
@@ -403,7 +485,7 @@ static void patch(void) {
     sendto_original = (sendto_t)*out;
     *out = (void *)sendto_hook;                                     // this table stays writable
     *find = (void *)dlsym_hook;
-    say("ready: version 4, cable first, %d Mbit/s pace, even frames, up to %d Mbit/s of urgent copies over Wi-Fi", PACE_MBIT, WIFI_MBIT);
+    say("ready: version 5, cable first, %d Mbit/s pace, even frames, up to %d Mbit/s of urgent copies over Wi-Fi", PACE_MBIT, WIFI_MBIT);
 }
 
 __attribute__((constructor)) static void load(void) {
