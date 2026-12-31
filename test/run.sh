@@ -8,7 +8,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 O=$T/drivers/vrlink/bin/linux64; mkdir -p "$O" "$T/bin"; ln -s "$V/bin/linux64" "$T/bin/linux64"
 [ -f "$S/driver_vrlink_valve.so" ] && F=$S/driver_vrlink_valve.so || F=$S/driver_vrlink.so
 cp "$F" "$O/driver_vrlink_valve.so"
-gcc -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -o "$O/driver_vrlink.so" cable.c -ldl || exit 1
+gcc -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -o "$O/driver_vrlink.so" cable.c -ldl -lpthread || exit 1
 gcc -O1 -w -o "$T/bench" test/bench.c -ldl || exit 1
 export VRLINK_CABLE_LOG=$T/log.txt
 "$T/bench" "$O/driver_vrlink.so" "$O/driver_vrlink_valve.so" > "$T/patched" 2>&1 &

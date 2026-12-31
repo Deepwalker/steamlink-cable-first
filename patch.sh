@@ -10,6 +10,6 @@ if [ "$1" = remove ]; then
     ours "$D/driver_vrlink.so" && mv -f "$D/driver_vrlink_valve.so" "$D/driver_vrlink.so"
     echo "Patch removed"; exit 0
 fi
-[ cable.so -nt cable.c ] || gcc -O2 -fPIC -shared -fvisibility=hidden -o cable.so cable.c -ldl || exit 1
+[ cable.so -nt cable.c ] || gcc -O2 -fPIC -shared -fvisibility=hidden -o cable.so cable.c -ldl -lpthread || exit 1
 ours "$D/driver_vrlink.so" || cp -pf "$D/driver_vrlink.so" "$D/driver_vrlink_valve.so" || exit 1
 cp cable.so "$D/.new" && chmod 755 "$D/.new" && mv -f "$D/.new" "$D/driver_vrlink.so" && echo "Patch installed"

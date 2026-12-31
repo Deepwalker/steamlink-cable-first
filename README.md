@@ -1,20 +1,30 @@
 # Steam Link: cable first
 
-A small patch for SteamVR on Linux. When a Meta Quest is connected with a USB cable, Steam Link stops sending a second copy of the video over Wi-Fi.
+A small patch for SteamVR on Linux that makes Steam Link usable over a USB cable with a Meta Quest.
 
-**Status:** works with a Quest 3 and SteamVR 2.19.7 (first live run: 319 Mbit/s over the cable, 1 Mbit/s over Wi-Fi). Other SteamVR versions are left untouched.
+**Status:** for SteamVR 2.19.7 only. Packet loss was measured on a real Quest 3 (below). A long game session is still to be confirmed.
 
 ## Why
 
-Steam Link sends every packet over every connection it has. With a cable plugged in, the whole stream still goes over Wi-Fi as well, and SteamVR has no setting that prefers the cable.
+- **Bursts.** Steam Link hands a whole video frame to the network in about 0.1 ms. Over USB, a Quest 3 loses part of such a burst, and the picture freezes or resets.
+- **Two copies.** Steam Link sends every packet over every connection it has. With a cable plugged in, the whole stream still goes over Wi-Fi as well, and SteamVR has no setting that prefers the cable.
 
 ## What it does
 
+- Sends packets to the cable at an even pace of 600 Mbit/s instead of all at once.
 - While the headset confirms that packets arrive over the cable, video goes over the cable only. One packet in 256 still goes over Wi-Fi, so that connection stays alive.
 - If the cable goes quiet for half a second, everything is sent over all connections again.
 - Without a cable, nothing changes.
 
-The headset still needs Wi-Fi to find the PC and connect.
+Echo requests sent to a Quest 3 over the cable, 90 bursts a second (`test/cable.c`):
+
+| Traffic | Lost with Valve's driver | Lost with the patch |
+|---|---|---|
+| 200 Mbit/s | 8.3% | 0% |
+| 350 Mbit/s | 16.8% | 0% |
+| 450 Mbit/s | 19.1% | 0.02% |
+
+The price is that the end of a large frame leaves a few milliseconds later. The headset still needs Wi-Fi to find the PC and connect.
 
 ## Before you install
 
@@ -40,7 +50,7 @@ sh patch.sh          # install
 sh patch.sh remove   # put Valve's driver back
 ```
 
-The log is `~/.local/share/Steam/logs/vrlink_cable.txt`. `ready: cable first` means the patch is active, `video over the cable only` means it is working.
+The log is `~/.local/share/Steam/logs/vrlink_cable.txt`. `ready: cable first, 600 Mbit/s pace` means the patch is active, `video over the cable only` means it is working.
 
 ## After a SteamVR update
 
@@ -48,6 +58,6 @@ An update may put Valve's driver back. Run `sh patch.sh` again. If Valve changed
 
 ## How it works
 
-`cable.c` builds a library that SteamVR loads as `driver_vrlink.so`. It loads Valve's original, kept next to it as `driver_vrlink_valve.so`, and replaces one entry in its function table in memory: "queue a packet on this link". Valve's file is not modified and is not included here.
+`cable.c` builds a library that SteamVR loads as `driver_vrlink.so`. It loads Valve's original, kept next to it as `driver_vrlink_valve.so`, and replaces two pointers in memory: "queue a packet on this link" and `sendto()`. Valve's file is not modified and is not included here.
 
 Not affiliated with Valve or Meta.
