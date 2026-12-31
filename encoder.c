@@ -8,6 +8,10 @@
 // for it. That frame comes out three or more times bigger than usual, is late again, is
 // asked for again, and the picture stands still. Here the encoder is told how strongly to
 // compress a full frame at least; the number follows the size the last ones came out at.
+//
+// A simple picture (a menu, the map) is coded almost without loss at this bitrate. When it
+// changes to a complex one at once, the first frame is coded as finely: 2800 KB. So no frame is
+// compressed less than LEAST_QP, which cannot be told from the original by eye.
 #include "encoder.h"
 #include <math.h>
 #include <stdint.h>
@@ -70,6 +74,10 @@ static int keep(session *s, const rate *r) {
         else return 0;
     s->r = *r; s->l = *r->layer;
     memcpy(&s->hl, hl, sizeof s->hl);
+    if (!s->hl.use_min) { s->hl.use_min = 1; s->hl.min_i = s->hl.min_p = s->hl.min_b = 0; }
+    if (s->hl.min_i < LEAST_QP) s->hl.min_i = LEAST_QP;
+    if (s->hl.min_p < LEAST_QP) s->hl.min_p = LEAST_QP;
+    if (s->hl.min_b < LEAST_QP) s->hl.min_b = LEAST_QP;
     s->r.mode = CONSTANT;
     s->l.max = s->l.average;
     s->l.h.next = &s->hl.h;
@@ -113,10 +121,13 @@ static void control_hook(void *cmd, const control *c) {
     session *s = now;
     const rate *r = c->h.next && c->h.next->type == S_RATE && c->flags & RATE_CONTROL ? (const rate *)c->h.next : 0;
     if (!s || !r) { control_original(cmd, c); return; }
+    h265_layer was = {0};               // what Steam Link asks for, for the log
+    const any *hl = r->layers && r->layer ? find(r->layer->h.next, S_H265_LAYER) : 0;
+    if (hl) memcpy(&was, hl, sizeof was);
     int ok = keep(s, r);
     if (!told++ && say && r->layers && r->layer)
-        say("encoder: mode %u, %llu Mbit/s (max %llu), %.1f fps, buffer %u ms (starts at %u)%s", r->mode, (unsigned long long)r->layer->average / 1000000, (unsigned long long)r->layer->max / 1000000,
-            (double)r->layer->fps_num / r->layer->fps_den, r->buffer_ms, r->start_ms, ok ? ", made constant" : ", not supported: left alone");
+        say("encoder: mode %u, %llu Mbit/s (max %llu), %.1f fps, buffer %u ms (starts at %u), limits %u %u-%u, %u %u-%u%s", r->mode, (unsigned long long)r->layer->average / 1000000, (unsigned long long)r->layer->max / 1000000,
+            (double)r->layer->fps_num / r->layer->fps_den, r->buffer_ms, r->start_ms, was.use_min, was.min_i, was.min_p, was.use_max, was.max_i, was.max_p, ok ? ", made constant" : ", not supported: left alone");
     if (!ok) { control_original(cmd, c); return; }
     control d = *c;
     d.h.next = &s->r.h;
