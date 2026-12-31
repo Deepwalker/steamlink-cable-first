@@ -41,7 +41,7 @@ static session all[8];
 static __thread session *now;           // the one the command buffer of this thread is for
 static __thread uint32_t query;         // and the slot its frame size will be in
 static __thread uint64_t query_pool;
-static struct { uint64_t pool; session *s; int full; } asked[64];
+static struct { uint64_t pool; session *s; int full, qp; } asked[64];
 static int told, fulls;
 
 static session *get(uint64_t id) {
@@ -127,13 +127,13 @@ static void control_hook(void *cmd, const control *c) {
 static void encode_hook(void *cmd, const any *e) {
     session *s = now;
     const h265_picture *p = (const h265_picture *)find(e->next, S_H265_PICTURE);
-    int full = 0;
+    int full = 0, qp = 0;
     if (s && s->known && p && p->picture) {
         full = p->picture->kind == IDR;
-        if (full) { ask(s, cmd, __atomic_load_n(&s->min_qp, __ATOMIC_RELAXED)); s->small = 1; }
+        if (full) { ask(s, cmd, qp = __atomic_load_n(&s->min_qp, __ATOMIC_RELAXED)); s->small = 1; }
         else if (s->small) { ask(s, cmd, 0); s->small = 0; }
     }
-    if (query < 64) { asked[query].pool = query_pool; asked[query].s = s; asked[query].full = full; }
+    if (query < 64) { asked[query].pool = query_pool; asked[query].s = s; asked[query].full = full; asked[query].qp = qp; }
     encode_original(cmd, e);
 }
 
@@ -152,10 +152,10 @@ static int result_hook(void *dev, uint64_t pool, uint32_t first, uint32_t count,
     asked[first].full = 0;
     if (!s || bytes < 1000) return r;
     // six steps make a full frame about 1.7 times smaller; go back down half as fast
-    int qp = __atomic_load_n(&s->min_qp, __ATOMIC_RELAXED), was = qp;
+    int qp = asked[first].qp, was = qp;
     double d = 7.8 * log2((double)bytes / FULL_BYTES);
     qp += (int)lround(d > 0 ? d : d / 2);
-    qp = qp < 24 ? 24 : qp > 46 ? 46 : qp;
+    qp = qp < 24 ? 24 : qp > 51 ? 51 : qp;
     __atomic_store_n(&s->min_qp, qp, __ATOMIC_RELAXED);
     if (say && (fulls++ < 20 || fulls % 50 == 0)) say("full frame %d: %llu KB at %d, next at %d", fulls, (unsigned long long)bytes / 1000, was, qp);
     return r;
